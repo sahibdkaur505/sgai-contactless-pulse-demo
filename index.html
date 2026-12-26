@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Contactless pulse and breathing demo</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#f2f1ec;--panel:#e5e6de;--ink:#222;--soft:#565750;--line:#c9cac2;--blue:#1f4fd8;--warn:#a13a12}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif}
+main{max-width:1040px;margin:auto;padding:28px 20px 40px}
+h1{font-size:clamp(28px,5vw,40px);font-weight:500;line-height:1.1;letter-spacing:-.02em;margin:0 0 10px}
+h2{font-size:18px;font-weight:500;margin:0 0 8px}
+p{margin:0 0 14px;max-width:66ch}
+.row{display:flex;flex-wrap:wrap;gap:10px;margin:18px 0}
+button{font:500 16px Inter,system-ui,sans-serif;min-height:44px;padding:0 18px;border:1px solid var(--ink);background:none;color:var(--ink);cursor:pointer}
+button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+button:focus-visible,input:focus-visible{outline:3px solid var(--blue);outline-offset:2px}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.5fr);gap:20px}
+.panel{background:var(--panel);padding:18px}
+#view{display:block;width:100%;aspect-ratio:4/3;background:#d5d6cd}
+#wave,#bwave{display:block;width:100%;height:110px}
+.two{border-top:1px solid var(--line);margin-top:18px;padding-top:18px}
+#bpm,#br{font-size:64px;font-weight:500;line-height:1;letter-spacing:-.03em;font-variant-numeric:tabular-nums}
+#msg,#bmsg{min-height:3.1em;margin-top:8px}
+.held{color:var(--warn)}
+.small{font-size:14px;color:var(--soft)}
+label{display:block;margin:12px 0 0}
+label span{float:right;font-variant-numeric:tabular-nums}
+input[type=range]{width:100%;height:32px;accent-color:var(--blue)}
+section{border-top:1px solid var(--line);margin-top:26px;padding-top:18px}
+[hidden]{display:none!important}
+@media(max-width:680px){.grid{grid-template-columns:minmax(0,1fr)}}
+</style>
+</head>
+<body>
+<main>
+<h1>Can a camera find your pulse and breathing?</h1>
+<p>Every heartbeat changes the color of your skin by a fraction of a percent. Every breath lifts your chest by a few millimeters. A camera can pick up both. Try it, then try to break it.</p>
+<div class="row">
+  <button id="bSim" aria-pressed="true">Simulated signal</button>
+  <button id="bCam" aria-pressed="false">Use my camera</button>
+</div>
+<div class="grid">
+  <div class="panel">
+    <canvas id="view" width="480" height="360" role="img" aria-label="Skin area being measured"></canvas>
+    <p class="small" id="viewNote" style="margin:10px 0 0"></p>
+  </div>
+  <div class="panel">
+    <div><span id="bpm">--</span> beats per minute</div>
+    <p id="msg" role="status">Collecting signal.</p>
+    <canvas id="wave" role="img" aria-label="Recovered pulse wave"></canvas>
+    <p class="small" style="margin:8px 0 0">Signal quality: <span id="q">--</span>. Below 55%, the demo shows no number.</p>
+    <div class="two"><span id="br">--</span> breaths per minute</div>
+    <p id="bmsg" role="status">Collecting signal.</p>
+    <canvas id="bwave" role="img" aria-label="Recovered breathing wave"></canvas>
+    <p class="small" style="margin:8px 0 0">Signal quality: <span id="bq">--</span>. Below 80%, the demo shows no number.</p>
+  </div>
+</div>
+<section id="breakIt">
+  <h2>Break it</h2>
+  <p>The hard part isn't finding a signal in good conditions. It's knowing when not to trust the answer.</p>
+  <label for="hr">Simulated heart rate <span id="hrV"></span></label><input id="hr" type="range" min="50" max="150" value="72">
+  <label for="rr">Simulated breathing rate <span id="rrV"></span></label><input id="rr" type="range" min="8" max="28" value="15">
+  <label for="st">Pulse signal reaching the camera <span id="stV"></span></label><input id="st" type="range" min="0" max="100" value="100">
+  <p class="small">Dim light, distance and more melanin in the skin can all weaken this signal. This slider is a simplification, not a model of any person.</p>
+  <label for="mo">Movement <span id="moV"></span></label><input id="mo" type="range" min="0" max="100" value="5">
+</section>
+<section>
+  <h2>How it works</h2>
+  <p>The code averages the red, green and blue values in one patch of skin about 30 times a second. It combines the three channels so that shared brightness changes cancel out, using a published method called POS (Wang et al., 2017). Then it looks for the strongest rhythm between 42 and 180 beats per minute. For breathing, it tracks how far the chest moves up and down between frames and looks for a slower rhythm, between 6 and 30 breaths per minute. If no rhythm stands out, it holds the number back. It can still be fooled: a flickering screen or lamp has a rhythm too.</p>
+</section>
+</main>
+<video id="vid" playsinline muted hidden></video>
+<script>
+// ---------- Signal processing (no page code in here) ----------
+const FS = 30, WINDOW_S = 12, MIN_QUALITY = 0.55;
+const BREATH_S = 30, MIN_BREATH_QUALITY = 0.8;
+
+// Camera frames arrive unevenly, so put them on an even 30 per second grid.
+function resample(samples) {
+  const t0 = samples[0].t, t1 = samples[samples.length - 1].t, out = [];
+  let j = 0;
+  for (let t = t0; t <= t1; t += 1 / FS) {
+    while (j < samples.length - 2 && samples[j + 1].t < t) j++;
+    const a = samples[j], b = samples[j + 1], k = Math.min(1, (t - a.t) / (b.t - a.t || 1));
+    out.push([0, 1, 2].map(c => a.c[c] + k * (b.c[c] - a.c[c])));
+  }
+  return out;
+}
+const mean = a => a.reduce((s, x) => s + x, 0) / a.length;
+const std = a => { const m = mean(a); return Math.sqrt(mean(a.map(x => (x - m) ** 2))); };
+
+// POS: project color onto a plane where shared brightness changes cancel.
+function pos(rgb) {
+  const L = Math.round(1.6 * FS), out = new Array(rgb.length).fill(0);
+  for (let i = 0; i + L <= rgb.length; i++) {
+    const w = rgb.slice(i, i + L), m = [0, 1, 2].map(c => mean(w.map(p => p[c])) || 1);
+    const s1 = w.map(p => p[1] / m[1] - p[2] / m[2]);                       // G - B
+    const s2 = w.map(p => p[1] / m[1] + p[2] / m[2] - 2 * p[0] / m[0]);   // G + B - 2R
+    const a = std(s1) / (std(s2) || 1e-9), h = s1.map((v, k) => v + a * s2[k]);
+    const hm = mean(h);
+    for (let k = 0; k < L; k++) out[i + k] += h[k] - hm;
+  }
+  return out;
+}
+
+// Breathing: how far did the picture move up or down since the last frame?
+// A "profile" is the average brightness of each row in the chest box.
+function rowShift(prev, cur) {
+  const d = mean(cur) - mean(prev);              // ignore overall brightness change
+  let top = 0, bottom = 0;
+  for (let i = 1; i < cur.length - 1; i++) {
+    const slope = (prev[i + 1] - prev[i - 1] + cur[i + 1] - cur[i - 1]) / 4;
+    top -= slope * (cur[i] - prev[i] - d); bottom += slope * slope;
+  }
+  return bottom / cur.length < 0.01 ? 0 : top / bottom;   // a blank area has nothing to track
+}
+function breathing(points) {                     // points: {t, y}
+  const FB = 5, t0 = points[0].t, t1 = points[points.length - 1].t, y = [];
+  for (let t = t0, j = 0; t + 1 / FB <= t1; t += 1 / FB) {
+    let sum = 0, n = 0;
+    while (j < points.length && points[j].t < t + 1 / FB) { sum += points[j++].y; n++; }
+    y.push(n ? sum / n : y[y.length - 1] || 0);
+  }
+  const mx = (y.length - 1) / 2, my = mean(y);   // remove slow drift
+  let a = 0, b = 0; y.forEach((v, i) => { a += (i - mx) * (v - my); b += (i - mx) ** 2; });
+  const wave = y.map((v, i) => v - my - a / b * (i - mx));
+  return { wave, ...analyze(wave, FB, 0.1, 0.5, 0.0025, 0.05) };
+}
+
+// Find the strongest rhythm, and how much of the total it explains.
+function analyze(wave, fs = FS, lo = 0.7, hi = 3, step = 0.01, near_ = 0.15) {
+  const n = wave.length, m = mean(wave), F = [], P = [];
+  const x = wave.map((v, i) => (v - m) * (0.5 - 0.5 * Math.cos(2 * Math.PI * i / (n - 1))));
+  for (let f = lo; f <= hi + 1e-6; f += step) {
+    let re = 0, im = 0;
+    for (let i = 0; i < n; i++) { const a = 2 * Math.PI * f * i / fs; re += x[i] * Math.cos(a); im += x[i] * Math.sin(a); }
+    F.push(f); P.push(re * re + im * im);
+  }
+  let k = 0; P.forEach((p, i) => { if (p > P[k]) k = i; });
+  const total = P.reduce((s, p) => s + p, 0) || 1;
+  const near = P.reduce((s, p, i) => s + (Math.abs(F[i] - F[k]) <= near_ ? p : 0), 0);
+  return { bpm: F[k] * 60, quality: near / total };
+}
+
+// Made-up chest: a striped shirt that rises and falls, plus noise and movement.
+function makeChest() {
+  let phase = 0, sway = 0;
+  const g = () => Math.sqrt(-2 * Math.log(1 - Math.random())) * Math.cos(2 * Math.PI * Math.random());
+  return (dt, rate, motion) => {
+    phase += dt * rate / 60; sway = sway * 0.97 + g() * 1.2 * motion;
+    const y = 2 * Math.sin(2 * Math.PI * phase) + sway;
+    return { y, rows: Array.from({ length: 80 }, (_, i) => 120 + 30 * Math.sin((i - y) / 7) + 15 * Math.sin((i - y) / 17 + 1) + g() * 0.4) };
+  };
+}
+
+// Made-up skin color with a pulse in it, plus noise and movement.
+function makeSimulator() {
+  let phase = 0, drift = 0, shine = 0;
+  const g = () => Math.sqrt(-2 * Math.log(1 - Math.random())) * Math.cos(2 * Math.PI * Math.random());
+  return (dt, bpm, strength, motion) => {
+    phase += dt * bpm / 60;
+    const a = 2 * Math.PI * phase, p = (Math.sin(a) + 0.3 * Math.sin(2 * a + 0.6)) * 0.006 * strength;
+    drift = drift * 0.95 + g() * 0.012 * motion;   // brightness, mostly cancelled
+    shine = shine * 0.85 + g() * 0.012 * motion;// glare, not cancelled
+    const base = [170, 120, 100], pulse = [0.33, 0.77, 0.53], glare = [0.4, 1.0, 0.7];
+    return { c: base.map((b, i) => b * (1 + drift + pulse[i] * p + glare[i] * shine + g() * 0.0008)), p };
+  };
+}
+if (typeof module !== 'undefined') module.exports = { FS, WINDOW_S, MIN_QUALITY, MIN_BREATH_QUALITY, resample, pos, analyze, makeSimulator, rowShift, breathing, makeChest };
+
+// ---------- Page ----------
+if (typeof document !== 'undefined') {
+  const $ = id => document.getElementById(id), view = $('view'), vc = view.getContext('2d', { willReadFrequently: true });
+  let mode = 'sim', samples = [], breaths = [], prevRows = null, y = 0, sim = makeSimulator(), chest = makeChest(), stream = null, last = performance.now() / 1000, lastCalc = 0, request = 0;
+  const labels = () => { $('hrV').textContent = $('hr').value + ' bpm'; $('rrV').textContent = $('rr').value + ' per minute'; $('stV').textContent = $('st').value + '%'; $('moV').textContent = $('mo').value + '%'; };
+  ['hr', 'rr', 'st', 'mo'].forEach(i => $(i).addEventListener('input', labels)); labels();
+
+  function reset(m) {
+    mode = m; samples = []; breaths = []; prevRows = null; y = 0;
+    $('bSim').setAttribute('aria-pressed', m === 'sim'); $('bCam').setAttribute('aria-pressed', m === 'cam');
+    $('breakIt').hidden = m !== 'sim';
+    $('viewNote').textContent = m === 'sim' ? 'Simulated skin above, simulated shirt below. The color change is exaggerated so you can see it.'
+      : 'Put your forehead or a cheek in the top box and your upper chest in the bottom one. Use steady, even light and hold still. Plain shirts are harder to track.';
+    show(null); showBreath(null); drawWave('wave', null); drawWave('bwave', null);
+  }
+  function stopCam() { if (stream) stream.getTracks().forEach(t => t.stop()); stream = null; }
+  $('bSim').onclick = () => { request++; stopCam(); reset('sim'); };
+  $('bCam').onclick = async () => {
+    const mine = ++request;
+    try {
+      const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: 640, height: 480 } });
+      if (mine !== request) { s.getTracks().forEach(t => t.stop()); return; }
+      stopCam(); stream = s; $('vid').srcObject = s; await $('vid').play(); reset('cam');
+    } catch (e) {
+      if (mine !== request) return;
+      stopCam(); reset('sim');
+      $('viewNote').textContent = 'The camera is not available here. Allow camera access, or open this demo in its own tab. Showing the simulation.';
+    }
+  };
+
+  function show(r) {
+    const have = samples.length ? samples[samples.length - 1].t - samples[0].t : 0;
+    $('msg').className = '';
+    if (!r) { $('bpm').textContent = '--'; $('q').textContent = '--'; $('msg').textContent = 'Collecting signal. ' + Math.max(1, Math.ceil(8 - have)) + ' seconds to go.'; return; }
+    $('q').textContent = Math.round(r.quality * 100) + '%';
+    if (r.quality < MIN_QUALITY) { $('bpm').textContent = '--'; $('msg').className = 'held'; $('msg').textContent = 'Number held back. The signal is too weak or too noisy to trust.'; }
+    else { $('bpm').textContent = Math.round(r.bpm); $('msg').textContent = mode === 'sim' ? 'The simulated heart rate is ' + $('hr').value + '. After a change, allow 12 seconds to catch up.' : 'An estimate from color alone.'; }
+  }
+  function showBreath(r) {
+    const have = breaths.length ? breaths[breaths.length - 1].t - breaths[0].t : 0;
+    const ok = r && r.quality >= MIN_BREATH_QUALITY;
+    $('br').textContent = ok ? Math.round(r.bpm) : '--'; $('bq').textContent = r ? Math.round(r.quality * 100) + '%' : '--';
+    $('bmsg').className = r && !ok ? 'held' : '';
+    $('bmsg').textContent = !r ? 'Breathing is slower, so it takes longer. ' + Math.max(1, Math.ceil(20 - have)) + ' seconds to go.'
+      : !ok ? 'Number held back. The movement is too weak or too messy to trust.'
+      : mode === 'sim' ? 'The simulated breathing rate is ' + $('rr').value + '. After a change, allow 30 seconds to catch up.' : 'An estimate from chest movement alone.';
+  }
+  function drawWave(id, w) {
+    const c = $(id), d = devicePixelRatio || 1, W = c.clientWidth, H = c.clientHeight;
+    if (c.width !== Math.round(W * d)) { c.width = Math.round(W * d); c.height = Math.round(H * d); }
+    const x = c.getContext('2d'); x.setTransform(d, 0, 0, d, 0, 0); x.clearRect(0, 0, W, H);
+    if (!w) return;
+    const s = id === 'wave' ? w.slice(FS, -FS) : w, top = Math.max(...s.map(Math.abs)) || 1;
+    x.strokeStyle = '#1f4fd8'; x.lineWidth = 2; x.beginPath();
+    s.forEach((v, i) => x.lineTo(i / (s.length - 1) * W, H / 2 - v / top * H * 0.44)); x.stroke();
+  }
+  function tick() {
+    const now = performance.now() / 1000, dt = Math.min(0.2, now - last);
+    if (now - last > 1) { samples = []; breaths = []; prevRows = null; y = 0; }   // tab was hidden: start again
+    last = now;
+    let c, rows;
+    if (mode === 'sim') {
+      const s = sim(dt, +$('hr').value, $('st').value / 100, $('mo').value / 100); c = s.c;
+      const k = s.p * 9;
+      vc.fillStyle = `rgb(${190 + k * 220},${135 - k * 160},${112 - k * 130})`; vc.fillRect(0, 0, 480, 190);
+      rows = chest(dt, +$('rr').value, $('mo').value / 100).rows;
+      for (let i = 0; i < 80; i++) { const b = rows[i]; vc.fillStyle = `rgb(${b * 0.55},${b * 0.8},${b * 1.25})`; vc.fillRect(0, 190 + i * 2.125, 480, 3); }
+    } else {
+      const v = $('vid'); if (v.readyState < 2) return;
+      const scale = Math.max(480 / v.videoWidth, 360 / v.videoHeight), w = v.videoWidth * scale, h = v.videoHeight * scale;
+      vc.save(); vc.translate(480, 0); vc.scale(-1, 1); vc.drawImage(v, (480 - w) / 2, (360 - h) / 2, w, h); vc.restore();
+      const px = vc.getImageData(190, 90, 100, 70).data, sum = [0, 0, 0];
+      for (let i = 0; i < px.length; i += 4) for (let j = 0; j < 3; j++) sum[j] += px[i + j];
+      c = sum.map(x => x / (px.length / 4));
+      const cp = vc.getImageData(140, 270, 200, 80).data; rows = [];
+      for (let r = 0; r < 80; r++) { let t = 0; for (let i = r * 800; i < r * 800 + 800; i += 4) t += cp[i] + cp[i + 1] + cp[i + 2]; rows.push(t / 600); }
+      vc.strokeStyle = '#fff'; vc.lineWidth = 3; vc.strokeRect(188, 88, 104, 74); vc.strokeRect(138, 268, 204, 84);
+    }
+    if (prevRows) y += rowShift(prevRows, rows);
+    prevRows = rows; breaths.push({ t: now, y });
+    while (now - breaths[0].t > BREATH_S) breaths.shift();
+    samples.push({ t: now, c });
+    while (now - samples[0].t > WINDOW_S) samples.shift();
+    if (now - lastCalc > 0.5) {
+      lastCalc = now;
+      if (now - samples[0].t < 8) { show(null); drawWave('wave', null); }
+      else { const w = pos(resample(samples)); show(analyze(w)); drawWave('wave', w); }
+      if (now - breaths[0].t < 20) showBreath(null);
+      else { const r = breathing(breaths); showBreath(r); drawWave('bwave', r.wave); }
+    }
+  }
+  reset('sim'); setInterval(tick, 1000 / FS);
+}
+</script>
+</body>
+</html>
